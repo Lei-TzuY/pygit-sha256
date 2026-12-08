@@ -14,11 +14,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python-version: "3.9"
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python-version: "3.13"
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python-version: "3.14"
           - os: windows-latest
             python-version: "3.13"
