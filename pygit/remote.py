@@ -588,6 +588,10 @@ class PackParser:
             shift += 7
 
 
+class NativeTagCacheMismatch(ValueError):
+    """Imported tag dependency disagrees with its native object type."""
+
+
 class NativeImporter:
     """Convert unpacked SHA-1 Git objects into pygit's SHA-256 object model."""
 
@@ -657,6 +661,8 @@ class NativeImporter:
             tag = TagObject()
             tag.deserialize(obj.data)
             tag.target_sha = self.converted[self._tag_target(obj.data)]
+            if self.store.read(tag.target_sha).type_name != tag.target_type:
+                raise NativeTagCacheMismatch("annotated tag target type disagrees with imported object")
             return self.store.write(tag)
         raise ValueError(f"Unsupported native object type: {obj.type_name}")
 

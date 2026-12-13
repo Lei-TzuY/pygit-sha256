@@ -221,7 +221,7 @@ class Repository:
 
     def fetch(self, remote: str = "origin") -> Dict[str, object]:
         """Fetch branches and tags from a smart HTTP remote."""
-        from .remote import NativeImporter, SmartHttpClient
+        from .remote import NativeImporter, NativeTagCacheMismatch, SmartHttpClient
 
         config = self._read_config()
         settings = config.get("remotes", {}).get(remote)
@@ -258,10 +258,23 @@ class Repository:
                 advertisement=advertisement,
             )
             importer = NativeImporter(self.store, result.objects, known=known_by_native)
-            imported = {
-                ref_name: importer.import_oid(native_oid)
-                for ref_name, native_oid in native_refs.items()
-            }
+            try:
+                imported = {
+                    ref_name: importer.import_oid(native_oid)
+                    for ref_name, native_oid in native_refs.items()
+                }
+            except (KeyError, NativeTagCacheMismatch):
+                if not known_by_native:
+                    raise
+                # A legacy flattened tag can survive in the cache after its
+                # remote ref was deleted. Retry once without trusting haves;
+                # do not publish refs or cache until the full import succeeds.
+                result = client.fetch(haves=(), advertisement=advertisement)
+                importer = NativeImporter(self.store, result.objects)
+                imported = {
+                    ref_name: importer.import_oid(native_oid)
+                    for ref_name, native_oid in native_refs.items()
+                }
             native_map.update(
                 {
                     pygit_sha: native_oid

@@ -206,3 +206,28 @@ def test_fetch_repairs_legacy_flattened_tag_cache(tmp_path, native_remote):
     for sha, oid in repo._read_native_map().items():
         assert repo.store.read(sha).type_name.decode() == native_remote.objects[oid].type_name
     assert repo.fetch()["objects"] == 0
+
+
+def test_deleted_inner_ref_does_not_flatten_nested_tag(tmp_path, native_remote):
+    repo = Repository.init(str(tmp_path / "legacy"))
+    repo.add_remote("origin", "https://example.test/native.git")
+    importer = NativeImporter(repo.store, native_remote.objects)
+    ordinary = {oid: importer.import_oid(oid) for oid, obj in native_remote.objects.items() if obj.type_name != "tag"}
+    refs = native_remote.advertisement.refs
+    commit = ordinary[refs["HEAD"]]
+    repo.refs.set_branch("main", commit)
+    repo.refs.set_tag("release", commit)
+    mapping = {sha: oid for oid, sha in ordinary.items()}
+    mapping[commit] = refs["refs/tags/release"]
+    repo._write_native_map(mapping)
+    native_remote.git("update-ref", "-d", "refs/tags/release")
+    repo.fetch()
+    outer = repo.store.read(repo.refs.get_tag("outer"))
+    assert isinstance(outer, TagObject)
+    assert outer.target_type == b"tag"
+    target = repo.store.read(outer.target_sha)
+    assert isinstance(target, TagObject), "INNER_TAG_FLATTENED: " + repr(type(target))
+
+    assert repo._read_native_map()[outer.target_sha] == refs["refs/tags/release"]
+    assert repo._read_native_map()[target.target_sha] == refs["HEAD"]
+    assert repo.fetch()["objects"] == 0
