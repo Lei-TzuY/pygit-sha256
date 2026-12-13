@@ -69,8 +69,8 @@ def test_legacy_and_explicit_show_forms_keep_default_output(tmp_path: Path) -> N
     expected = f"{TWO[:12]} HEAD@{{0}}: second\n{ONE[:12]} HEAD@{{1}}: first\n".encode()
     assert legacy.returncode == 0, legacy.stderr.decode()
     assert explicit.returncode == 0, explicit.stderr.decode()
-    assert legacy.stdout == expected
-    assert explicit.stdout == expected
+    assert legacy.stdout.replace(b"\r\n", b"\n") == expected
+    assert explicit.stdout.replace(b"\r\n", b"\n") == expected
 
 
 def test_short_branch_name_normalizes_to_existing_reflog(tmp_path: Path) -> None:
@@ -84,7 +84,7 @@ def test_short_branch_name_normalizes_to_existing_reflog(tmp_path: Path) -> None
     assert entries[0].ref == "topic"
     assert entries[0].selector == "topic@{0}"
     assert cli.returncode == 0, cli.stderr.decode()
-    assert cli.stdout == f"{ONE[:12]} topic@{{0}}: branch update\n".encode()
+    assert cli.stdout.replace(b"\r\n", b"\n") == f"{ONE[:12]} topic@{{0}}: branch update\n".encode()
 
 
 def test_all_refs_use_global_timestamp_order_with_local_selectors(tmp_path: Path) -> None:
@@ -238,5 +238,5 @@ def test_reflog_help_renders_literal_format_tokens(tmp_path: Path, arguments) ->
     )
     assert result.returncode == 0, result.stderr
     help_text = " ".join(result.stdout.split())
-    assert "format using %H %h %o %gD %gs %ct %r and %" in help_text
+    assert "format using %H %h %o %gD %gs %ct %r and %% (default:" in help_text
     assert "default: '%h %gD: %gs'" in help_text

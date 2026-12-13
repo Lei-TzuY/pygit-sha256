@@ -195,4 +195,4 @@ def test_for_each_ref_help_renders_literal_format_atoms(capsys) -> None:
     with pytest.raises(SystemExit) as exc:
         dispatch(["for-each-ref", "--help"])
     assert exc.value.code == 0
-    assert "%(...)-style ref atoms" in " ".join(capsys.readouterr().out.split())
+    assert "format output using %(...)-style ref atoms" in " ".join(capsys.readouterr().out.split())
