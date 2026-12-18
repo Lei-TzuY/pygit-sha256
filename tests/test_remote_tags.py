@@ -231,3 +231,74 @@ def test_deleted_inner_ref_does_not_flatten_nested_tag(tmp_path, native_remote):
     assert repo._read_native_map()[outer.target_sha] == refs["refs/tags/release"]
     assert repo._read_native_map()[target.target_sha] == refs["HEAD"]
     assert repo.fetch()["objects"] == 0
+
+
+def _legacy_nested_tag_cache(tmp_path, native_remote):
+    """Build the legacy cache whose flattened inner tag ref was deleted remotely."""
+    repo = Repository.init(str(tmp_path / "legacy-retry"))
+    repo.add_remote("origin", "https://example.test/native.git")
+    importer = NativeImporter(repo.store, native_remote.objects)
+    ordinary = {oid: importer.import_oid(oid) for oid, obj in native_remote.objects.items() if obj.type_name != "tag"}
+    refs = dict(native_remote.advertisement.refs)
+    commit = ordinary[refs["HEAD"]]
+    repo.refs.set_branch("main", commit)
+    repo.refs.set_tag("release", commit)
+    mapping = {sha: oid for oid, sha in ordinary.items()}
+    mapping[commit] = refs["refs/tags/release"]
+    repo._write_native_map(mapping)
+    native_remote.git("update-ref", "-d", "refs/tags/release")
+    return repo, refs, mapping
+
+
+def _record_fetches(monkeypatch, on_retry=None):
+    calls = []
+    original = SmartHttpClient.fetch
+
+    def recording(self, *args, **kwargs):
+        haves = kwargs["haves"] if "haves" in kwargs else args[0]
+        calls.append({"haves": tuple(haves), "advertisement": kwargs.get("advertisement")})
+        result = original(self, *args, **kwargs)
+        if on_retry is not None and len(calls) == 2:
+            on_retry(result)
+        return result
+
+    monkeypatch.setattr(SmartHttpClient, "fetch", recording)
+    return calls
+
+
+def _metadata_snapshot(repo_root):
+    root = repo_root / ".pygit"
+    return {
+        str(p.relative_to(root)): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and "objects" not in p.relative_to(root).parts
+    }
+
+
+def test_legacy_cache_recovery_retries_once_without_haves(tmp_path, native_remote, monkeypatch):
+    repo, refs, mapping = _legacy_nested_tag_cache(tmp_path, native_remote)
+    calls = _record_fetches(monkeypatch)
+    repo.fetch()
+    assert len(calls) == 2
+    assert set(calls[0]["haves"]) == set(mapping.values())
+    assert calls[0]["haves"]
+    assert calls[1]["haves"] == ()
+    assert calls[1]["advertisement"] is calls[0]["advertisement"]
+
+
+def test_failed_legacy_cache_retry_publishes_no_refs_or_cache(tmp_path, native_remote, monkeypatch):
+    repo, refs, mapping = _legacy_nested_tag_cache(tmp_path, native_remote)
+    inner = refs["refs/tags/release"]
+    removed = []
+
+    def drop_inner_tag(result):
+        removed.append(result.objects.pop(inner, None))
+
+    before = _metadata_snapshot(tmp_path / "legacy-retry")
+    calls = _record_fetches(monkeypatch, on_retry=drop_inner_tag)
+    with pytest.raises(KeyError):
+        repo.fetch()
+    assert removed and removed[0] is not None
+    assert len(calls) == 2
+    assert _metadata_snapshot(tmp_path / "legacy-retry") == before
+    assert repo._read_native_map() == mapping
