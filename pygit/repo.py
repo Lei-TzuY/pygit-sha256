@@ -32,7 +32,7 @@ from typing import Dict, List, Optional, Tuple
 from .diff import diff_stat, format_stat_block, unified_diff
 from .ignore import IgnoreMatcher
 from .index import Index, IndexEntry, _mode_for
-from .objects import BlobObject, CommitObject, GitObject, TreeObject
+from .objects import BlobObject, CommitObject, GitObject, TagObject, TreeObject
 from .objects.commit import Identity
 from .refs import ReflogEntry, RefStore
 from .store import ObjectStore
@@ -221,7 +221,7 @@ class Repository:
 
     def fetch(self, remote: str = "origin") -> Dict[str, object]:
         """Fetch branches and tags from a smart HTTP remote."""
-        from .remote import NativeImporter, SmartHttpClient
+        from .remote import NativeImporter, NativeTagCacheMismatch, SmartHttpClient
 
         config = self._read_config()
         settings = config.get("remotes", {}).get(remote)
@@ -232,6 +232,18 @@ class Repository:
         advertisement = client.discover()
         native_map = self._read_native_map(remote)
         known_by_native = {native: sha for sha, native in native_map.items()}
+        # Older fetches flattened annotated tags and overwrote their targets'
+        # native identities. Restore each peeled target before advertising haves
+        # so the server sends the missing tag objects instead of omitting them.
+        for ref_name, peeled_oid in advertisement.refs.items():
+            if not ref_name.startswith("refs/tags/") or not ref_name.endswith("^{}"):
+                continue
+            tag_oid = advertisement.refs.get(ref_name[:-3])
+            flattened_sha = known_by_native.get(tag_oid)
+            if flattened_sha and not isinstance(self.store.read(flattened_sha), TagObject):
+                native_map[flattened_sha] = peeled_oid
+                del known_by_native[tag_oid]
+                known_by_native[peeled_oid] = flattened_sha
         native_refs = self._advertised_import_refs(advertisement.refs)
 
         if native_refs and all(native_oid in known_by_native for native_oid in native_refs.values()):
@@ -246,10 +258,23 @@ class Repository:
                 advertisement=advertisement,
             )
             importer = NativeImporter(self.store, result.objects, known=known_by_native)
-            imported = {
-                ref_name: importer.import_oid(native_oid)
-                for ref_name, native_oid in native_refs.items()
-            }
+            try:
+                imported = {
+                    ref_name: importer.import_oid(native_oid)
+                    for ref_name, native_oid in native_refs.items()
+                }
+            except (KeyError, NativeTagCacheMismatch):
+                if not known_by_native:
+                    raise
+                # A legacy flattened tag can survive in the cache after its
+                # remote ref was deleted. Retry once without trusting haves;
+                # do not publish refs or cache until the full import succeeds.
+                result = client.fetch(haves=(), advertisement=advertisement)
+                importer = NativeImporter(self.store, result.objects)
+                imported = {
+                    ref_name: importer.import_oid(native_oid)
+                    for ref_name, native_oid in native_refs.items()
+                }
             native_map.update(
                 {
                     pygit_sha: native_oid
