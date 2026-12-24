@@ -55,6 +55,16 @@ def _snapshot_logs(repo: Repository) -> dict[str, bytes]:
     }
 
 
+def _uniform_lf(data: bytes) -> bytes:
+    """Accept native CRLF output only when every line uses it consistently."""
+    lines = data.count(b"\n")
+    crlf = data.count(b"\r\n")
+    assert crlf in (0, lines), f"mixed line endings: {data!r}"
+    normalized = data.replace(b"\r\n", b"\n")
+    assert b"\r" not in normalized, f"stray carriage return: {data!r}"
+    return normalized
+
+
 def test_legacy_and_explicit_show_forms_keep_default_output(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _write_log(
@@ -69,8 +79,8 @@ def test_legacy_and_explicit_show_forms_keep_default_output(tmp_path: Path) -> N
     expected = f"{TWO[:12]} HEAD@{{0}}: second\n{ONE[:12]} HEAD@{{1}}: first\n".encode()
     assert legacy.returncode == 0, legacy.stderr.decode()
     assert explicit.returncode == 0, explicit.stderr.decode()
-    assert legacy.stdout == expected
-    assert explicit.stdout == expected
+    assert _uniform_lf(legacy.stdout) == expected
+    assert _uniform_lf(explicit.stdout) == expected
 
 
 def test_short_branch_name_normalizes_to_existing_reflog(tmp_path: Path) -> None:
@@ -84,7 +94,7 @@ def test_short_branch_name_normalizes_to_existing_reflog(tmp_path: Path) -> None
     assert entries[0].ref == "topic"
     assert entries[0].selector == "topic@{0}"
     assert cli.returncode == 0, cli.stderr.decode()
-    assert cli.stdout == f"{ONE[:12]} topic@{{0}}: branch update\n".encode()
+    assert _uniform_lf(cli.stdout) == f"{ONE[:12]} topic@{{0}}: branch update\n".encode()
 
 
 def test_all_refs_use_global_timestamp_order_with_local_selectors(tmp_path: Path) -> None:
@@ -224,3 +234,33 @@ def test_show_is_read_only_and_cli_options_match_api(tmp_path: Path) -> None:
         f"{entry.selector}\t{entry.new_oid}\t{entry.message}" for entry in api
     ]
     assert _snapshot_logs(repo) == before
+
+
+@pytest.mark.parametrize("arguments", [("reflog",), ("reflog", "show")])
+def test_reflog_help_renders_literal_format_tokens(tmp_path: Path, arguments) -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "pygit", *arguments, "--help"],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    help_text = " ".join(result.stdout.split())
+    assert "format using %H %h %o %gD %gs %ct %r and %% (default:" in help_text
+    assert "default: '%h %gD: %gs'" in help_text
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"a\r\nb\n", b"a\nb\r\n", b"a\rb\n"],
+)
+def test_uniform_lf_rejects_mixed_or_stray_carriage_returns(data: bytes) -> None:
+    with pytest.raises(AssertionError):
+        _uniform_lf(data)
+
+
+def test_uniform_lf_accepts_consistent_native_endings() -> None:
+    assert _uniform_lf(b"a\r\nb\r\n") == b"a\nb\n"
+    assert _uniform_lf(b"a\nb\n") == b"a\nb\n"
