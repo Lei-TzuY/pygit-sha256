@@ -302,3 +302,61 @@ def test_failed_legacy_cache_retry_publishes_no_refs_or_cache(tmp_path, native_r
     assert len(calls) == 2
     assert _metadata_snapshot(tmp_path / "legacy-retry") == before
     assert repo._read_native_map() == mapping
+
+
+def test_legacy_flattened_tag_repaired_without_peeled_advertisement(
+    tmp_path, native_remote, monkeypatch
+):
+    """A remote that omits ^{} entries must not let the fast path keep a flattened tag."""
+    git = native_remote.git
+    first = git("rev-parse", "main").decode().strip()
+    tree = git("rev-parse", "main^{tree}").decode().strip()
+    second = git("commit-tree", tree, "-p", first, input=b"second\n").decode().strip()
+    git("update-ref", "refs/heads/main", second)
+    git("update-ref", "refs/tags/light", second)
+    for name in ("outer", "payload", "snapshot"):
+        git("update-ref", "-d", f"refs/tags/{name}")
+    release = git("rev-parse", "refs/tags/release").decode().strip()
+    objects = PackParser(
+        git("pack-objects", "--stdout", "--revs", input=f"{second}\n{release}\n".encode())
+    ).parse()
+
+    original_discover = SmartHttpClient.discover
+
+    def without_peeled(self):
+        advertisement = original_discover(self)
+        for name in [name for name in advertisement.refs if name.endswith("^{}")]:
+            del advertisement.refs[name]
+        return advertisement
+
+    monkeypatch.setattr(SmartHttpClient, "discover", without_peeled)
+
+    repo = Repository.init(str(tmp_path / "legacy-unpeeled"))
+    repo.add_remote("origin", "https://example.test/native.git")
+    importer = NativeImporter(repo.store, objects)
+    ordinary = {oid: importer.import_oid(oid) for oid, obj in objects.items() if obj.type_name != "tag"}
+    repo.refs.set_branch("main", ordinary[second])
+    repo.refs.set_tag("light", ordinary[second])
+    repo.refs.set_tag("release", ordinary[first])
+    # Former cache shape: the annotated tag overwrote its target commit's entry,
+    # and every advertised OID (main, light, release) already resolves.
+    mapping = {sha: oid for oid, sha in ordinary.items()}
+    mapping[ordinary[first]] = release
+    repo._write_native_map(mapping)
+
+    assert repo.fetch()["objects"] > 0
+    tag_sha = repo.refs.get_tag("release")
+    tag = repo.store.read(tag_sha)
+    assert isinstance(tag, TagObject), "FLATTENED_TAG_KEPT: " + repr(type(tag))
+    assert tag.target_sha == ordinary[first]
+    assert tag.target_type == b"commit"
+    fixed = repo._read_native_map()
+    assert fixed[tag_sha] == release
+    assert fixed[ordinary[first]] == first
+    assert repo.refs.get_tag("light") == ordinary[second]
+
+    # Repaired cache and the verified lightweight tag take the fast path again.
+    native_remote.requests.clear()
+    assert repo.fetch()["objects"] == 0
+    assert len(native_remote.requests) == 1
+    assert repo.refs.get_tag("release") == tag_sha

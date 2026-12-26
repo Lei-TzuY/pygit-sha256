@@ -221,7 +221,12 @@ class Repository:
 
     def fetch(self, remote: str = "origin") -> Dict[str, object]:
         """Fetch branches and tags from a smart HTTP remote."""
-        from .remote import NativeImporter, NativeTagCacheMismatch, SmartHttpClient
+        from .remote import (
+            NativeExporter,
+            NativeImporter,
+            NativeTagCacheMismatch,
+            SmartHttpClient,
+        )
 
         config = self._read_config()
         settings = config.get("remotes", {}).get(remote)
@@ -244,6 +249,32 @@ class Repository:
                 native_map[flattened_sha] = peeled_oid
                 del known_by_native[tag_oid]
                 known_by_native[peeled_oid] = flattened_sha
+        # A remote may omit the ^{} peeled entry, so the repair above cannot see
+        # every flattened tag. Verify each remaining tag ref that the cache
+        # resolves to a non-tag object by re-exporting that object: a
+        # lightweight tag reproduces the advertised OID, a flattened annotated
+        # tag does not. Unverified entries are neither trusted by the fast path
+        # nor sent as haves, so the server supplies the real tag object.
+        untrusted = set()
+        for ref_name, tag_oid in advertisement.refs.items():
+            if not ref_name.startswith("refs/tags/") or ref_name.endswith("^{}"):
+                continue
+            cached_sha = known_by_native.get(tag_oid)
+            if not cached_sha:
+                continue
+            try:
+                if isinstance(self.store.read(cached_sha), TagObject):
+                    continue
+                verifier = NativeExporter(
+                    self.store, native_map, have_shas=set(native_map) - {cached_sha}
+                )
+                verified = verifier.export_oid(cached_sha) == tag_oid
+            except (KeyError, ValueError, FileNotFoundError):
+                verified = False
+            if not verified:
+                untrusted.add(tag_oid)
+        for native_oid in untrusted:
+            known_by_native.pop(native_oid, None)
         native_refs = self._advertised_import_refs(advertisement.refs)
 
         if native_refs and all(native_oid in known_by_native for native_oid in native_refs.values()):
@@ -254,7 +285,7 @@ class Repository:
             object_count = 0
         else:
             result = client.fetch(
-                haves=native_map.values(),
+                haves=[oid for oid in native_map.values() if oid not in untrusted],
                 advertisement=advertisement,
             )
             importer = NativeImporter(self.store, result.objects, known=known_by_native)
